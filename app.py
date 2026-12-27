@@ -1,4 +1,6 @@
 import re
+from PIL import Image
+import pytesseract
 import streamlit as st
 import pandas as pd
 import gspread
@@ -474,30 +476,65 @@ with tab1:
                 st.rerun()
 
 # ==========================================
-# TAB 2 (NEW): WHATSAPP QUICK PASTE
+# TAB 2: WHATSAPP QUICK PASTE + IMAGE UPLOAD
 # ==========================================
 with tab_wa:
-    st.subheader("⚡ WhatsApp Quick Paste")
-    st.caption("Har line mein 1 entry paste karein. Example: `Diesel 2500 GJ12BX4717 ICICI 27/12/2026` ya `Yash payment received 50000 BOB`")
+    st.subheader("⚡ WhatsApp Paste & GPay Screenshot Upload")
+    st.caption("Text message paste karein ya GPay/Bill screenshot upload karein — app khud padhkar preview table bana dega.")
 
-    wa_text = st.text_area(
-        "WhatsApp Messages Yahan Paste Karein",
-        height=140,
-        placeholder="Diesel 2500 GJ12BX4717 ICICI\nToll 650 GJ12BX4717 Cash\nYash payment received 50000 BOB 26/12/2026"
+    input_mode = st.radio(
+        "Entry Source Chunein:",
+        ["📸 Upload Image (GPay SS / Bill)", "📝 Paste Text Message"],
+        horizontal=True
     )
 
-    if st.button("🔍 Parse Messages (Preview Banayein)", use_container_width=True):
-        lines = [ln.strip() for ln in wa_text.splitlines() if ln.strip()]
-        if not lines:
-            st.warning("Pehle kam se kam 1 message paste karein.")
-        else:
+    if "Upload Image" in input_mode:
+        uploaded_files = st.file_uploader(
+            "GPay Screenshot ya Bill Photo upload karein (ek saath multiple bhi chalenge)",
+            type=["png", "jpg", "jpeg", "webp"],
+            accept_multiple_files=True
+        )
+        if uploaded_files and st.button("🔍 Read Screenshots (Extract Entries)", use_container_width=True):
             parsed_rows = []
-            for ln in lines:
-                res = parse_whatsapp_line(ln, existing_parties, all_vehicles)
-                if res:
-                    parsed_rows.append(res)
-            st.session_state["wa_preview"] = pd.DataFrame(parsed_rows)
+            for uf in uploaded_files:
+                try:
+                    img = Image.open(uf)
+                    extracted_text = pytesseract.image_to_string(img)
+                    # Clean empty lines and combine into one readable string for parsing
+                    clean_text = " ".join([ln.strip() for ln in extracted_text.splitlines() if ln.strip()])
+                    if clean_text:
+                        res = parse_whatsapp_line(clean_text, existing_parties, all_vehicles)
+                        if res:
+                            res["Details"] = f"[{uf.name}] {res['Details'][:120]}"
+                            parsed_rows.append(res)
+                    else:
+                        st.warning(f"{uf.name} mein koi saaf text nahi mila.")
+                except Exception as e:
+                    st.error(f"{uf.name} read karne mein error: {e}")
 
+            if parsed_rows:
+                st.session_state["wa_preview"] = pd.DataFrame(parsed_rows)
+                st.success(f"{len(parsed_rows)} image(s) read ho gayi! Neeche check karke Save karein.")
+
+    else:
+        wa_text = st.text_area(
+            "WhatsApp Messages Yahan Paste Karein",
+            height=140,
+            placeholder="Diesel 2500 GJ12BX4717 ICICI\nToll 650 GJ12BX4717 Cash\nYash payment received 50000 BOB 26/12/2026"
+        )
+        if st.button("🔍 Parse Messages (Preview Banayein)", use_container_width=True):
+            lines = [ln.strip() for ln in wa_text.splitlines() if ln.strip()]
+            if not lines:
+                st.warning("Pehle kam se kam 1 message paste karein.")
+            else:
+                parsed_rows = []
+                for ln in lines:
+                    res = parse_whatsapp_line(ln, existing_parties, all_vehicles)
+                    if res:
+                        parsed_rows.append(res)
+                st.session_state["wa_preview"] = pd.DataFrame(parsed_rows)
+
+    # --- SHARED EDITABLE PREVIEW & SAVE ---
     if "wa_preview" in st.session_state and not st.session_state["wa_preview"].empty:
         st.info("Neeche table mein agar koi Amount / Account / Party / Vehicle badalna ho to double-click karke edit kar lein, phir **Save All** dabayein.")
         edited_df = st.data_editor(
@@ -540,7 +577,6 @@ with tab_wa:
             if st.button("🗑️ Clear", use_container_width=True):
                 st.session_state.pop("wa_preview", None)
                 st.rerun()
-
 # ==========================================
 # TAB 3: VASOOLI / PAYABLE / CONTRA TRANSFER
 # ==========================================
