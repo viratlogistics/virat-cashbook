@@ -1,8 +1,9 @@
+import re
 import streamlit as st
 import pandas as pd
 import gspread
 from google.oauth2.service_account import Credentials
-from datetime import date
+from datetime import date, datetime
 
 st.set_page_config(page_title="Virat Logistics CashBook", page_icon="💰", layout="wide")
 
@@ -11,7 +12,6 @@ SHEET_NAME = "Virat_Logistics_Data"
 TAB_NAME = "CashBook"
 COLUMNS = ["Date", "Type", "Account", "Category", "Details", "Amount", "Party", "Vehicle"]
 
-# Bank Accounts (naya bank jodne ke liye yahan naam add karein)
 BANK_ACCOUNTS = [
     "Bank of Baroda",
     "Bank of Baroda Kim",
@@ -20,12 +20,10 @@ BANK_ACCOUNTS = [
 ]
 LIQUID_ACCOUNTS = ["Cash"] + BANK_ACCOUNTS
 
-# Accrual Accounts
 RECEIVABLE_ACC = "Party Udhaar (Receivable)"
 PAYABLE_ACC = "Dena Baki (Payable)"
 ALL_ACCOUNTS = LIQUID_ACCOUNTS + [RECEIVABLE_ACC, PAYABLE_ACC]
 
-# Default Vehicles (baaki trucks aap yahan ya seedha app ke andar se add kar sakte hain)
 DEFAULT_VEHICLES = [
     "Office / General",
     "GJ12BX4717",
@@ -65,7 +63,6 @@ def get_sheet():
         ws.append_row(COLUMNS)
         return ws
 
-    # Agar G1 (Party) aur H1 (Vehicle) missing hon toh khud add kar dega
     headers = ws.row_values(1)
     if not headers:
         ws.append_row(COLUMNS)
@@ -101,6 +98,141 @@ def add_rows(rows):
     for r in rows:
         sheet.append_row(r)
     st.cache_data.clear()
+
+# --- WHATSAPP MESSAGE SMART PARSER ---
+def parse_whatsapp_line(text, known_parties, known_vehicles):
+    raw = text.strip()
+    if not raw:
+        return None
+    low = raw.lower()
+
+    # 1. Date extract (DD/MM/YYYY, DD-MM-YY, YYYY-MM-DD)
+    parsed_date = date.today()
+    date_match = re.search(r"\b(\d{1,2})[/-](\d{1,2})[/-](\d{2,4})\b", raw)
+    iso_match = re.search(r"\b(\d{4})-(\d{1,2})-(\d{1,2})\b", raw)
+    if iso_match:
+        try:
+            y, m, d = map(int, iso_match.groups())
+            parsed_date = date(y, m, d)
+        except ValueError:
+            pass
+    elif date_match:
+        try:
+            d, m, y = map(int, date_match.groups())
+            if y < 100:
+                y += 2000
+            parsed_date = date(y, m, d)
+        except ValueError:
+            pass
+
+    # 2. Amount extract (ignore vehicle digits & dates)
+    cleaned_for_amt = re.sub(r"\b[A-Z]{2}\s?\d{2}\s?[A-Z]{1,2}\s?\d{4}\b", " ", raw, flags=re.IGNORECASE)
+    cleaned_for_amt = re.sub(r"\b\d{1,2}[/-]\d{1,2}[/-]\d{2,4}\b", " ", cleaned_for_amt)
+    cleaned_for_amt = re.sub(r"\b\d{4}-\d{1,2}-\d{1,2}\b", " ", cleaned_for_amt)
+    # Remove phone numbers (10 digits)
+    cleaned_for_amt = re.sub(r"\b\d{10,}\b", " ", cleaned_for_amt)
+
+    amt_candidates = re.findall(r"(?:₹|rs\.?|inr)?\s*(\d[\d,]*(?:\.\d{1,2})?)", cleaned_for_amt, flags=re.IGNORECASE)
+    amount = 0.0
+    if amt_candidates:
+        nums = []
+        for c in amt_candidates:
+            try:
+                val = float(c.replace(",", ""))
+                if val > 0:
+                    nums.append(val)
+            except ValueError:
+                pass
+        if nums:
+            # Prefer number with ₹/rs nearby, else largest realistic number
+            rs_match = re.search(r"(?:₹|rs\.?|inr)\s*(\d[\d,]*(?:\.\d{1,2})?)", cleaned_for_amt, flags=re.IGNORECASE)
+            if rs_match:
+                amount = float(rs_match.group(1).replace(",", ""))
+            else:
+                amount = max(nums)
+
+    # 3. Vehicle extract (e.g. GJ12BX4717 or GJ-05-AB-1234)
+    vehicle = "Office / General"
+    veh_match = re.search(r"\b([A-Z]{2}[-\s]?\d{2}[-\s]?[A-Z]{1,2}[-\s]?\d{4})\b", raw, flags=re.IGNORECASE)
+    if veh_match:
+        vehicle = re.sub(r"[-\s]", "", veh_match.group(1)).upper()
+    else:
+        for v in known_vehicles:
+            if v not in ["Office / General", "Market / Hired Truck"] and v.lower() in low:
+                vehicle = v
+                break
+        if vehicle == "Office / General" and any(w in low for w in ["hired", "market", "bahar ki gaadi"]):
+            vehicle = "Market / Hired Truck"
+
+    # 4. Account detect
+    account = "Cash"
+    if "kim" in low:
+        account = "Bank of Baroda Kim"
+    elif "bob" in low or "baroda" in low:
+        account = "Bank of Baroda"
+    elif "icici" in low:
+        account = "ICICI Bank"
+    elif "idfc" in low:
+        account = "IDFC First Bank"
+    elif "udhaar" in low or "udhar" in low or "bill" in low or "baki" in low:
+        account = RECEIVABLE_ACC
+    elif "payable" in low or "dena" in low:
+        account = PAYABLE_ACC
+    elif any(w in low for w in ["gpay", "upi", "neft", "rtgs", "imps", "bank", "online"]):
+        account = BANK_ACCOUNTS[0]
+
+    # 5. Type & Category detect
+    e_type = "Expense"
+    category = "Other"
+
+    if any(w in low for w in ["diesel", "fuel", "petrol", "pump", "cng"]):
+        category = "Diesel"
+        e_type = "Expense"
+    elif any(w in low for w in ["toll", "fastag", "fasttag", "blackbuck"]):
+        category = "Toll / FASTag"
+        e_type = "Expense"
+    elif any(w in low for w in ["driver", "kharch", "bhatta", "advance", "khoraki", "hamali"]):
+        category = "Driver Kharch"
+        e_type = "Expense"
+    elif any(w in low for w in ["repair", "service", "tyre", "tire", "puncher", "puncture", "oil", "spare", "mechanic"]):
+        category = "Repair & Maintenance"
+        e_type = "Expense"
+    elif any(w in low for w in ["emi", "insurance", "tax", "permit", "passing", "fitness"]):
+        category = "EMI / Insurance / Tax"
+        e_type = "Expense"
+    elif any(w in low for w in ["salary", "pagar"]):
+        category = "Salary"
+        e_type = "Expense"
+    elif any(w in low for w in ["office", "rent", "light", "tea", "chai", "wifi", "recharge"]):
+        category = "Office Expense"
+        e_type = "Expense"
+    elif any(w in low for w in ["hired", "broker", "market truck"]):
+        category = "Hired Truck Bhada"
+        e_type = "Expense"
+    elif any(w in low for w in ["received", "recd", "aaya", "jama", "credit", "payment in", "bhada aaya", "vasooli"]):
+        category = "Freight / Billing"
+        e_type = "Income"
+    elif any(w in low for w in ["freight", "billing", "trip", "lr"]):
+        category = "Freight / Billing"
+        e_type = "Income"
+
+    # 6. Party match (from existing parties)
+    party = ""
+    for p in sorted(known_parties, key=len, reverse=True):
+        if p and p.lower() in low:
+            party = p
+            break
+
+    return {
+        "Date": str(parsed_date),
+        "Type": e_type,
+        "Account": account,
+        "Category": category,
+        "Details": raw,
+        "Amount": float(amount),
+        "Party": party,
+        "Vehicle": vehicle
+    }
 
 # --- BALANCE & REPORT CALCULATIONS ---
 def calc_balance(df, account):
@@ -240,7 +372,6 @@ with h2:
 df = load_data()
 monthly_df, ie_df = get_monthly_summary(df)
 
-# Existing Parties & Vehicles list (auto-detected from sheet, zero Masters tab needed)
 existing_parties = sorted([p for p in df["Party"].unique().tolist() if p]) if not df.empty else []
 sheet_vehicles = [v for v in df["Vehicle"].unique().tolist() if v] if not df.empty else []
 all_vehicles = list(dict.fromkeys(DEFAULT_VEHICLES + sorted(sheet_vehicles)))
@@ -263,27 +394,23 @@ curr_month_label = date.today().strftime("%b %Y")
 curr_row = monthly_df[monthly_df["MonthKey"] == curr_month_key] if not monthly_df.empty else pd.DataFrame()
 curr_month_profit = float(curr_row["Profit"].iloc[0]) if not curr_row.empty else 0.0
 
-# Row 1: Cash & Bank Total
 c1, c2, c3 = st.columns(3)
 c1.metric("💵 Cash Balance", f"₹ {cash_bal:,.2f}")
 c2.metric("🏦 Total Bank Balance", f"₹ {total_bank_bal:,.2f}")
 c3.metric("💼 Total Cash + Bank", f"₹ {total_liquid:,.2f}")
 
-# Row 2: Bank-wise Live Cards
 if BANK_ACCOUNTS:
     st.caption("🏦 Bank-wise Live Balance")
     b_cols = st.columns(len(BANK_ACCOUNTS))
     for i, bank in enumerate(BANK_ACCOUNTS):
         b_cols[i].metric(bank, f"₹ {bank_balances[bank]:,.2f}")
 
-# Row 3: Market Udhaari & Net Position
 st.caption("📋 Market Udhaari & Net Position (Accrual)")
 u1, u2, u3 = st.columns(3)
 u1.metric("📥 Lena Baki (Party Udhaar)", f"₹ {receivable_bal:,.2f}")
 u2.metric("📤 Dena Baki (Payable)", f"₹ {payable_bal:,.2f}")
 u3.metric("⚖️ Net Position", f"₹ {net_position:,.2f}", help="Cash + Bank + Lena Baki - Dena Baki")
 
-# Row 4: Accrual Profit Summary
 st.caption("📊 Accrual Profit & Loss (Billing Basis)")
 p1, p2, p3, p4 = st.columns(4)
 p1.metric("📈 Total Income", f"₹ {total_inc:,.2f}")
@@ -293,9 +420,10 @@ p4.metric(f"🗓️ {curr_month_label} Profit", f"₹ {curr_month_profit:,.2f}")
 
 st.divider()
 
-# --- 6 SIMPLE TABS ---
-tab1, tab2, tab3, tab4, tab5, tab6 = st.tabs([
+# --- 7 SIMPLE TABS (WITH WHATSAPP QUICK PASTE) ---
+tab1, tab_wa, tab2, tab3, tab4, tab5, tab6 = st.tabs([
     "➕ Entry",
+    "⚡ WhatsApp Paste",
     "🔄 Vasooli / Transfer",
     "👥 Party Outstanding",
     "🚛 Vehicle Profit",
@@ -346,7 +474,75 @@ with tab1:
                 st.rerun()
 
 # ==========================================
-# TAB 2: VASOOLI / PAYABLE / CONTRA TRANSFER
+# TAB 2 (NEW): WHATSAPP QUICK PASTE
+# ==========================================
+with tab_wa:
+    st.subheader("⚡ WhatsApp Quick Paste")
+    st.caption("Har line mein 1 entry paste karein. Example: `Diesel 2500 GJ12BX4717 ICICI 27/12/2026` ya `Yash payment received 50000 BOB`")
+
+    wa_text = st.text_area(
+        "WhatsApp Messages Yahan Paste Karein",
+        height=140,
+        placeholder="Diesel 2500 GJ12BX4717 ICICI\nToll 650 GJ12BX4717 Cash\nYash payment received 50000 BOB 26/12/2026"
+    )
+
+    if st.button("🔍 Parse Messages (Preview Banayein)", use_container_width=True):
+        lines = [ln.strip() for ln in wa_text.splitlines() if ln.strip()]
+        if not lines:
+            st.warning("Pehle kam se kam 1 message paste karein.")
+        else:
+            parsed_rows = []
+            for ln in lines:
+                res = parse_whatsapp_line(ln, existing_parties, all_vehicles)
+                if res:
+                    parsed_rows.append(res)
+            st.session_state["wa_preview"] = pd.DataFrame(parsed_rows)
+
+    if "wa_preview" in st.session_state and not st.session_state["wa_preview"].empty:
+        st.info("Neeche table mein agar koi Amount / Account / Party / Vehicle badalna ho to double-click karke edit kar lein, phir **Save All** dabayein.")
+        edited_df = st.data_editor(
+            st.session_state["wa_preview"],
+            num_rows="dynamic",
+            use_container_width=True,
+            column_config={
+                "Type": st.column_config.SelectboxColumn("Type", options=["Income", "Expense", "Opening Balance"]),
+                "Account": st.column_config.SelectboxColumn("Account", options=ALL_ACCOUNTS),
+                "Category": st.column_config.SelectboxColumn("Category", options=CATEGORIES),
+                "Amount": st.column_config.NumberColumn("Amount (₹)", min_value=0.0, step=100.0)
+            }
+        )
+
+        col_s1, col_s2 = st.columns([3, 1])
+        with col_s1:
+            if st.button("✅ Save All Entries to Sheet", type="primary", use_container_width=True):
+                to_save = []
+                for _, r in edited_df.iterrows():
+                    amt = float(pd.to_numeric(r["Amount"], errors="coerce") or 0.0)
+                    if amt > 0:
+                        to_save.append([
+                            str(r["Date"]).strip(),
+                            str(r["Type"]).strip(),
+                            str(r["Account"]).strip(),
+                            str(r["Category"]).strip(),
+                            str(r["Details"]).strip(),
+                            amt,
+                            str(r["Party"]).strip(),
+                            str(r["Vehicle"]).strip()
+                        ])
+                if to_save:
+                    add_rows(to_save)
+                    st.session_state.pop("wa_preview", None)
+                    st.success(f"{len(to_save)} entries Google Sheet mein save ho gayi!")
+                    st.rerun()
+                else:
+                    st.error("Kisi bhi row mein Amount 0 se zyada nahi hai.")
+        with col_s2:
+            if st.button("🗑️ Clear", use_container_width=True):
+                st.session_state.pop("wa_preview", None)
+                st.rerun()
+
+# ==========================================
+# TAB 3: VASOOLI / PAYABLE / CONTRA TRANSFER
 # ==========================================
 with tab2:
     mode = st.radio(
@@ -450,7 +646,7 @@ with tab2:
                     st.rerun()
 
 # ==========================================
-# TAB 3: PARTY-WISE OUTSTANDING & LEDGER
+# TAB 4: PARTY-WISE OUTSTANDING & LEDGER
 # ==========================================
 with tab3:
     rec_summary = get_party_summary(df, RECEIVABLE_ACC, "receivable")
@@ -512,7 +708,6 @@ with tab3:
     else:
         sel_ledger_party = st.selectbox("Party Select Karein", existing_parties, key="party_ledger_sel")
         p_df = df[df["Party"] == sel_ledger_party].copy()
-        # Transfer double rows ko clean rakhne ke liye: sirf actual account movement dikhayein
         p_rec_bal = calc_balance(p_df, RECEIVABLE_ACC)
         p_pay_bal = calc_payable(p_df)
         p_tot_inc = p_df[p_df["Type"] == "Income"]["Amount"].sum()
@@ -525,7 +720,7 @@ with tab3:
         st.dataframe(p_df.iloc[::-1].reset_index(drop=True), use_container_width=True)
 
 # ==========================================
-# TAB 4: VEHICLE-WISE PROFIT REPORT
+# TAB 5: VEHICLE-WISE PROFIT REPORT
 # ==========================================
 with tab4:
     if ie_df.empty:
@@ -587,7 +782,7 @@ with tab4:
             )
 
 # ==========================================
-# TAB 5: MONTHLY PROFIT REPORT (ACCRUAL)
+# TAB 6: MONTHLY PROFIT REPORT (ACCRUAL)
 # ==========================================
 with tab5:
     if monthly_df.empty:
@@ -641,7 +836,7 @@ with tab5:
         )
 
 # ==========================================
-# TAB 6: PASSBOOK & FILTER
+# TAB 7: PASSBOOK & FILTER
 # ==========================================
 with tab6:
     if df.empty:
