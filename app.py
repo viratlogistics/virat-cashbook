@@ -1,11 +1,11 @@
 import re
-from PIL import Image
-import pytesseract
 import streamlit as st
 import pandas as pd
 import gspread
 from google.oauth2.service_account import Credentials
-from datetime import date, datetime
+from datetime import date
+from PIL import Image
+import pytesseract
 
 st.set_page_config(page_title="Virat Logistics CashBook", page_icon="💰", layout="wide")
 
@@ -26,11 +26,20 @@ RECEIVABLE_ACC = "Party Udhaar (Receivable)"
 PAYABLE_ACC = "Dena Baki (Payable)"
 ALL_ACCOUNTS = LIQUID_ACCOUNTS + [RECEIVABLE_ACC, PAYABLE_ACC]
 
-DEFAULT_VEHICLES = [
-    "Office / General",
-    "GJ12BX4717",
-    "Market / Hired Truck"
+# Sirf 3 apni gaadiyan hi Vehicle Profit mein aayengi
+OWN_VEHICLES = [
+    "GJ06ZZ0891",
+    "GJ19Y8653",
+    "GJ12BX4717"
 ]
+DEFAULT_VEHICLES = ["Office / General", "Market / Hired Truck"] + OWN_VEHICLES
+
+# Driver aur GPay naam se apni gaadi auto-detect karne ke liye
+VEHICLE_KEYWORDS = {
+    "GJ06ZZ0891": ["ishmail", "ismail", "aadil shah", "adil shah", "aadil", "adil"],
+    "GJ19Y8653": ["alam khan", "shaybe alam", "shabe alam", "shaybe", "alam"],
+    "GJ12BX4717": ["sher khan", "rukhsar bano", "rukhsar", "sher"]
+}
 
 CATEGORIES = [
     "Freight / Billing",
@@ -65,6 +74,7 @@ def get_sheet():
         ws.append_row(COLUMNS)
         return ws
 
+    # Agar G1 (Party) aur H1 (Vehicle) missing hon toh khud add kar dega
     headers = ws.row_values(1)
     if not headers:
         ws.append_row(COLUMNS)
@@ -101,14 +111,14 @@ def add_rows(rows):
         sheet.append_row(r)
     st.cache_data.clear()
 
-# --- WHATSAPP MESSAGE SMART PARSER ---
+# --- WHATSAPP & GPAY SMART PARSER (RETURNS LIST OF ROWS) ---
 def parse_whatsapp_line(text, known_parties, known_vehicles):
     raw = text.strip()
     if not raw:
         return []
     low = raw.lower()
 
-    # 1. Date extract
+    # 1. Date extract (DD/MM/YYYY, DD-MM-YY, YYYY-MM-DD)
     parsed_date = date.today()
     date_match = re.search(r"\b(\d{1,2})[/-](\d{1,2})[/-](\d{2,4})\b", raw)
     iso_match = re.search(r"\b(\d{4})-(\d{1,2})-(\d{1,2})\b", raw)
@@ -127,28 +137,39 @@ def parse_whatsapp_line(text, known_parties, known_vehicles):
         except ValueError:
             pass
 
-    # 2. Vehicle extract
+    # 2. Vehicle extract (sirf apni 3 gaadiyan, baaki sab Market / Hired Truck)
     vehicle = "Office / General"
+    driver_matched = False
     veh_match = re.search(r"\b([A-Z]{2}[-\s]?\d{2}[-\s]?[A-Z]{1,2}[-\s]?\d{4})\b", raw, flags=re.IGNORECASE)
     if veh_match:
-        vehicle = re.sub(r"[-\s]", "", veh_match.group(1)).upper()
+        found_v = re.sub(r"[-\s]", "", veh_match.group(1)).upper()
+        if found_v in OWN_VEHICLES:
+            vehicle = found_v
+        else:
+            vehicle = "Market / Hired Truck"
     else:
-        for v in known_vehicles:
-            if v not in ["Office / General", "Market / Hired Truck"] and v.lower() in low:
-                vehicle = v
+        for v_no, kw_list in VEHICLE_KEYWORDS.items():
+            if any(kw in low for kw in kw_list):
+                vehicle = v_no
+                driver_matched = True
                 break
+        if vehicle == "Office / General" and any(w in low for w in ["hired", "market", "bahar ki gaadi", "through"]):
+            vehicle = "Market / Hired Truck"
 
-    # 3. Special Trip + Broker check (e.g., "Through Ks Trans FRT 6300 booking 6500")
+    # 3. Special Trip + Broker Auto-Split (e.g., "Through Ks Trans FRT 6300 booking 6500")
     booking_match = re.search(r"\bbooking\s*(?:₹|rs\.?|inr)?\s*(\d[\d,]*(?:\.\d{1,2})?)", raw, flags=re.IGNORECASE)
     frt_match = re.search(r"\b(?:frt|freight|hire|bhada)\s*(?:₹|rs\.?|inr)?\s*(\d[\d,]*(?:\.\d{1,2})?)", raw, flags=re.IGNORECASE)
-    broker_match = re.search(r"\bthrough\s+([A-Za-z0-9 &.\-]+?)(?=\s+(?:frt|freight|booking|rs|₹|\d)|\.|,|$)", raw, flags=re.IGNORECASE)
+    broker_match = re.search(
+        r"\bthrough\s+([A-Za-z0-9 &.\-]+?)(?=\s+(?:frt|freight|booking|rs|₹|\d)|\.|,|$)",
+        raw,
+        flags=re.IGNORECASE
+    )
 
     if booking_match and frt_match:
         booking_amt = float(booking_match.group(1).replace(",", ""))
         frt_amt = float(frt_match.group(1).replace(",", ""))
         broker_name = broker_match.group(1).strip() if broker_match else ""
 
-        # Party match (existing parties se)
         party_name = ""
         for p in sorted(known_parties, key=len, reverse=True):
             if p and p.lower() in low:
@@ -178,7 +199,7 @@ def parse_whatsapp_line(text, known_parties, known_vehicles):
             }
         ]
 
-    # --- Normal single-entry parsing (baaki messages ke liye) ---
+    # 4. Normal single-entry parsing
     cleaned_for_amt = re.sub(r"\b[A-Z]{2}\s?\d{2}\s?[A-Z]{1,2}\s?\d{4}\b", " ", raw, flags=re.IGNORECASE)
     cleaned_for_amt = re.sub(r"\b\d{1,2}[/-]\d{1,2}[/-]\d{2,4}\b", " ", cleaned_for_amt)
     cleaned_for_amt = re.sub(r"\b\d{4}-\d{1,2}-\d{1,2}\b", " ", cleaned_for_amt)
@@ -187,7 +208,14 @@ def parse_whatsapp_line(text, known_parties, known_vehicles):
     amt_candidates = re.findall(r"(?:₹|rs\.?|inr)?\s*(\d[\d,]*(?:\.\d{1,2})?)", cleaned_for_amt, flags=re.IGNORECASE)
     amount = 0.0
     if amt_candidates:
-        nums = [float(c.replace(",", "")) for c in amt_candidates if float(c.replace(",", "")) > 0]
+        nums = []
+        for c in amt_candidates:
+            try:
+                val = float(c.replace(",", ""))
+                if val > 0:
+                    nums.append(val)
+            except ValueError:
+                pass
         if nums:
             rs_match = re.search(r"(?:₹|rs\.?|inr)\s*(\d[\d,]*(?:\.\d{1,2})?)", cleaned_for_amt, flags=re.IGNORECASE)
             amount = float(rs_match.group(1).replace(",", "")) if rs_match else max(nums)
@@ -214,7 +242,7 @@ def parse_whatsapp_line(text, known_parties, known_vehicles):
         category = "Diesel"
     elif any(w in low for w in ["toll", "fastag", "fasttag", "blackbuck"]):
         category = "Toll / FASTag"
-    elif any(w in low for w in ["driver", "kharch", "bhatta", "advance", "khoraki", "hamali"]):
+    elif driver_matched or any(w in low for w in ["driver", "kharch", "bhatta", "advance", "khoraki", "hamali"]):
         category = "Driver Kharch"
     elif any(w in low for w in ["repair", "service", "tyre", "tire", "puncher", "puncture", "oil", "spare", "mechanic"]):
         category = "Repair & Maintenance"
@@ -354,7 +382,12 @@ def get_vehicle_profit(ie_df, selected_month="All Months"):
     if sub.empty:
         return pd.DataFrame(columns=cols), pd.DataFrame()
 
-    sub["VehicleLabel"] = sub["Vehicle"].apply(lambda x: x if x else "Office / General")
+    # Sirf apni 3 gaadiyan hi Vehicle Profit mein aayengi (broker/market gaadiyan bahar rahengi)
+    sub = sub[sub["Vehicle"].isin(OWN_VEHICLES)].copy()
+    if sub.empty:
+        return pd.DataFrame(columns=cols), pd.DataFrame()
+
+    sub["VehicleLabel"] = sub["Vehicle"]
     piv = sub.pivot_table(
         index="VehicleLabel",
         columns="Type",
@@ -436,7 +469,7 @@ p4.metric(f"🗓️ {curr_month_label} Profit", f"₹ {curr_month_profit:,.2f}")
 
 st.divider()
 
-# --- 7 SIMPLE TABS (WITH WHATSAPP QUICK PASTE) ---
+# --- 7 SIMPLE TABS ---
 tab1, tab_wa, tab2, tab3, tab4, tab5, tab6 = st.tabs([
     "➕ Entry",
     "⚡ WhatsApp Paste",
@@ -514,13 +547,12 @@ with tab_wa:
                 try:
                     img = Image.open(uf)
                     extracted_text = pytesseract.image_to_string(img)
-                    # Clean empty lines and combine into one readable string for parsing
                     clean_text = " ".join([ln.strip() for ln in extracted_text.splitlines() if ln.strip()])
                     if clean_text:
-                        res = parse_whatsapp_line(clean_text, existing_parties, all_vehicles)
-                        if res:
-                            res["Details"] = f"[{uf.name}] {res['Details'][:120]}"
-                            parsed_rows.append(res)
+                        res_list = parse_whatsapp_line(clean_text, existing_parties, all_vehicles)
+                        for r in res_list:
+                            r["Details"] = f"[{uf.name}] {r['Details'][:120]}"
+                            parsed_rows.append(r)
                     else:
                         st.warning(f"{uf.name} mein koi saaf text nahi mila.")
                 except Exception as e:
@@ -528,13 +560,13 @@ with tab_wa:
 
             if parsed_rows:
                 st.session_state["wa_preview"] = pd.DataFrame(parsed_rows)
-                st.success(f"{len(parsed_rows)} image(s) read ho gayi! Neeche check karke Save karein.")
+                st.success(f"{len(parsed_rows)} entry row(s) extract ho gayi! Neeche check karke Save karein.")
 
     else:
         wa_text = st.text_area(
             "WhatsApp Messages Yahan Paste Karein",
             height=140,
-            placeholder="Diesel 2500 GJ12BX4717 ICICI\nToll 650 GJ12BX4717 Cash\nYash payment received 50000 BOB 26/12/2026"
+            placeholder="GJ 05AU 7096.Lr no 5737.Morai, Vapi to Sky high polypack. Ank.Through Ks Trans FRT 6300 booking 6500.\nDiesel 2500 GJ12BX4717 ICICI\nAadil Shah 1500 ICICI"
         )
         if st.button("🔍 Parse Messages (Preview Banayein)", use_container_width=True):
             lines = [ln.strip() for ln in wa_text.splitlines() if ln.strip()]
@@ -543,12 +575,10 @@ with tab_wa:
             else:
                 parsed_rows = []
                 for ln in lines:
-                    res = parse_whatsapp_line(ln, existing_parties, all_vehicles)
-                    if res:
-                        parsed_rows.extend(res)
+                    res_list = parse_whatsapp_line(ln, existing_parties, all_vehicles)
+                    parsed_rows.extend(res_list)
                 st.session_state["wa_preview"] = pd.DataFrame(parsed_rows)
 
-    # --- SHARED EDITABLE PREVIEW & SAVE ---
     if "wa_preview" in st.session_state and not st.session_state["wa_preview"].empty:
         st.info("Neeche table mein agar koi Amount / Account / Party / Vehicle badalna ho to double-click karke edit kar lein, phir **Save All** dabayein.")
         edited_df = st.data_editor(
@@ -591,6 +621,7 @@ with tab_wa:
             if st.button("🗑️ Clear", use_container_width=True):
                 st.session_state.pop("wa_preview", None)
                 st.rerun()
+
 # ==========================================
 # TAB 3: VASOOLI / PAYABLE / CONTRA TRANSFER
 # ==========================================
@@ -770,7 +801,7 @@ with tab3:
         st.dataframe(p_df.iloc[::-1].reset_index(drop=True), use_container_width=True)
 
 # ==========================================
-# TAB 5: VEHICLE-WISE PROFIT REPORT
+# TAB 5: VEHICLE-WISE PROFIT REPORT (OWN 3 ONLY)
 # ==========================================
 with tab4:
     if ie_df.empty:
@@ -781,55 +812,59 @@ with tab4:
 
         veh_df, veh_ie_sub = get_vehicle_profit(ie_df, sel_v_month)
 
-        st.subheader(f"🚛 Vehicle-wise Profit ({sel_v_month})")
-        st.dataframe(
-            veh_df.style.format({
-                "Income": "₹ {:,.2f}",
-                "Expense": "₹ {:,.2f}",
-                "Net Profit": "₹ {:,.2f}",
-                "Margin %": "{:.1f}%"
-            }),
-            use_container_width=True,
-            hide_index=True
-        )
-
-        st.bar_chart(veh_df.set_index("Vehicle")[["Income", "Expense", "Net Profit"]])
-
-        st.download_button(
-            "📥 Download Vehicle Profit CSV",
-            veh_df.to_csv(index=False).encode("utf-8"),
-            f"Vehicle_Profit_{sel_v_month.replace(' ', '_')}.csv",
-            "text/csv"
-        )
-
-        st.divider()
-        st.subheader("🔧 Ek Gaadi ka Detailed Kharch & Trips")
-        sel_one_veh = st.selectbox("Gaadi Select Karein", veh_df["Vehicle"].tolist(), key="single_veh_sel")
-        v_sub = veh_ie_sub[veh_ie_sub["VehicleLabel"] == sel_one_veh]
-
-        v_inc = v_sub[v_sub["Type"] == "Income"]["Amount"].sum()
-        v_exp = v_sub[v_sub["Type"] == "Expense"]["Amount"].sum()
-        vc1, vc2, vc3 = st.columns(3)
-        vc1.metric(f"{sel_one_veh} Income", f"₹ {v_inc:,.2f}")
-        vc2.metric(f"{sel_one_veh} Expense", f"₹ {v_exp:,.2f}")
-        vc3.metric(f"{sel_one_veh} Net Profit", f"₹ {(v_inc - v_exp):,.2f}")
-
-        v_cat = (
-            v_sub.groupby(["Type", "Category"], as_index=False)["Amount"]
-            .sum()
-            .sort_values(["Type", "Amount"], ascending=[True, False])
-        )
-        st.dataframe(
-            v_cat.style.format({"Amount": "₹ {:,.2f}"}),
-            use_container_width=True,
-            hide_index=True
-        )
-
-        with st.expander(f"📋 {sel_one_veh} ki Saari Entries Dekhein"):
+        st.subheader(f"🚛 Own Vehicle Profit ({sel_v_month})")
+        st.caption("Is table mein sirf aapki 3 apni gaadiyan dikhti hain: GJ06ZZ0891, GJ19Y8653, aur GJ12BX4717.")
+        if veh_df.empty:
+            st.info("Is mahine mein apni 3 gaadiyon ki koi entry nahi hai.")
+        else:
             st.dataframe(
-                v_sub[["Date", "Type", "Account", "Category", "Party", "Details", "Amount"]].iloc[::-1].reset_index(drop=True),
-                use_container_width=True
+                veh_df.style.format({
+                    "Income": "₹ {:,.2f}",
+                    "Expense": "₹ {:,.2f}",
+                    "Net Profit": "₹ {:,.2f}",
+                    "Margin %": "{:.1f}%"
+                }),
+                use_container_width=True,
+                hide_index=True
             )
+
+            st.bar_chart(veh_df.set_index("Vehicle")[["Income", "Expense", "Net Profit"]])
+
+            st.download_button(
+                "📥 Download Vehicle Profit CSV",
+                veh_df.to_csv(index=False).encode("utf-8"),
+                f"Vehicle_Profit_{sel_v_month.replace(' ', '_')}.csv",
+                "text/csv"
+            )
+
+            st.divider()
+            st.subheader("🔧 Ek Gaadi ka Detailed Kharch & Trips")
+            sel_one_veh = st.selectbox("Gaadi Select Karein", veh_df["Vehicle"].tolist(), key="single_veh_sel")
+            v_sub = veh_ie_sub[veh_ie_sub["VehicleLabel"] == sel_one_veh]
+
+            v_inc = v_sub[v_sub["Type"] == "Income"]["Amount"].sum()
+            v_exp = v_sub[v_sub["Type"] == "Expense"]["Amount"].sum()
+            vc1, vc2, vc3 = st.columns(3)
+            vc1.metric(f"{sel_one_veh} Income", f"₹ {v_inc:,.2f}")
+            vc2.metric(f"{sel_one_veh} Expense", f"₹ {v_exp:,.2f}")
+            vc3.metric(f"{sel_one_veh} Net Profit", f"₹ {(v_inc - v_exp):,.2f}")
+
+            v_cat = (
+                v_sub.groupby(["Type", "Category"], as_index=False)["Amount"]
+                .sum()
+                .sort_values(["Type", "Amount"], ascending=[True, False])
+            )
+            st.dataframe(
+                v_cat.style.format({"Amount": "₹ {:,.2f}"}),
+                use_container_width=True,
+                hide_index=True
+            )
+
+            with st.expander(f"📋 {sel_one_veh} ki Saari Entries Dekhein"):
+                st.dataframe(
+                    v_sub[["Date", "Type", "Account", "Category", "Party", "Details", "Amount"]].iloc[::-1].reset_index(drop=True),
+                    use_container_width=True
+                )
 
 # ==========================================
 # TAB 6: MONTHLY PROFIT REPORT (ACCRUAL)
