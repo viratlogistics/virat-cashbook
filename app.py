@@ -105,10 +105,10 @@ def add_rows(rows):
 def parse_whatsapp_line(text, known_parties, known_vehicles):
     raw = text.strip()
     if not raw:
-        return None
+        return []
     low = raw.lower()
 
-    # 1. Date extract (DD/MM/YYYY, DD-MM-YY, YYYY-MM-DD)
+    # 1. Date extract
     parsed_date = date.today()
     date_match = re.search(r"\b(\d{1,2})[/-](\d{1,2})[/-](\d{2,4})\b", raw)
     iso_match = re.search(r"\b(\d{4})-(\d{1,2})-(\d{1,2})\b", raw)
@@ -127,33 +127,7 @@ def parse_whatsapp_line(text, known_parties, known_vehicles):
         except ValueError:
             pass
 
-    # 2. Amount extract (ignore vehicle digits & dates)
-    cleaned_for_amt = re.sub(r"\b[A-Z]{2}\s?\d{2}\s?[A-Z]{1,2}\s?\d{4}\b", " ", raw, flags=re.IGNORECASE)
-    cleaned_for_amt = re.sub(r"\b\d{1,2}[/-]\d{1,2}[/-]\d{2,4}\b", " ", cleaned_for_amt)
-    cleaned_for_amt = re.sub(r"\b\d{4}-\d{1,2}-\d{1,2}\b", " ", cleaned_for_amt)
-    # Remove phone numbers (10 digits)
-    cleaned_for_amt = re.sub(r"\b\d{10,}\b", " ", cleaned_for_amt)
-
-    amt_candidates = re.findall(r"(?:₹|rs\.?|inr)?\s*(\d[\d,]*(?:\.\d{1,2})?)", cleaned_for_amt, flags=re.IGNORECASE)
-    amount = 0.0
-    if amt_candidates:
-        nums = []
-        for c in amt_candidates:
-            try:
-                val = float(c.replace(",", ""))
-                if val > 0:
-                    nums.append(val)
-            except ValueError:
-                pass
-        if nums:
-            # Prefer number with ₹/rs nearby, else largest realistic number
-            rs_match = re.search(r"(?:₹|rs\.?|inr)\s*(\d[\d,]*(?:\.\d{1,2})?)", cleaned_for_amt, flags=re.IGNORECASE)
-            if rs_match:
-                amount = float(rs_match.group(1).replace(",", ""))
-            else:
-                amount = max(nums)
-
-    # 3. Vehicle extract (e.g. GJ12BX4717 or GJ-05-AB-1234)
+    # 2. Vehicle extract
     vehicle = "Office / General"
     veh_match = re.search(r"\b([A-Z]{2}[-\s]?\d{2}[-\s]?[A-Z]{1,2}[-\s]?\d{4})\b", raw, flags=re.IGNORECASE)
     if veh_match:
@@ -163,10 +137,61 @@ def parse_whatsapp_line(text, known_parties, known_vehicles):
             if v not in ["Office / General", "Market / Hired Truck"] and v.lower() in low:
                 vehicle = v
                 break
-        if vehicle == "Office / General" and any(w in low for w in ["hired", "market", "bahar ki gaadi"]):
-            vehicle = "Market / Hired Truck"
 
-    # 4. Account detect
+    # 3. Special Trip + Broker check (e.g., "Through Ks Trans FRT 6300 booking 6500")
+    booking_match = re.search(r"\bbooking\s*(?:₹|rs\.?|inr)?\s*(\d[\d,]*(?:\.\d{1,2})?)", raw, flags=re.IGNORECASE)
+    frt_match = re.search(r"\b(?:frt|freight|hire|bhada)\s*(?:₹|rs\.?|inr)?\s*(\d[\d,]*(?:\.\d{1,2})?)", raw, flags=re.IGNORECASE)
+    broker_match = re.search(r"\bthrough\s+([A-Za-z0-9 &.\-]+?)(?=\s+(?:frt|freight|booking|rs|₹|\d)|\.|,|$)", raw, flags=re.IGNORECASE)
+
+    if booking_match and frt_match:
+        booking_amt = float(booking_match.group(1).replace(",", ""))
+        frt_amt = float(frt_match.group(1).replace(",", ""))
+        broker_name = broker_match.group(1).strip() if broker_match else ""
+
+        # Party match (existing parties se)
+        party_name = ""
+        for p in sorted(known_parties, key=len, reverse=True):
+            if p and p.lower() in low:
+                party_name = p
+                break
+
+        return [
+            {
+                "Date": str(parsed_date),
+                "Type": "Income",
+                "Account": RECEIVABLE_ACC,
+                "Category": "Freight / Billing",
+                "Details": raw,
+                "Amount": booking_amt,
+                "Party": party_name,
+                "Vehicle": vehicle
+            },
+            {
+                "Date": str(parsed_date),
+                "Type": "Expense",
+                "Account": PAYABLE_ACC,
+                "Category": "Hired Truck Bhada",
+                "Details": raw,
+                "Amount": frt_amt,
+                "Party": broker_name,
+                "Vehicle": vehicle
+            }
+        ]
+
+    # --- Normal single-entry parsing (baaki messages ke liye) ---
+    cleaned_for_amt = re.sub(r"\b[A-Z]{2}\s?\d{2}\s?[A-Z]{1,2}\s?\d{4}\b", " ", raw, flags=re.IGNORECASE)
+    cleaned_for_amt = re.sub(r"\b\d{1,2}[/-]\d{1,2}[/-]\d{2,4}\b", " ", cleaned_for_amt)
+    cleaned_for_amt = re.sub(r"\b\d{4}-\d{1,2}-\d{1,2}\b", " ", cleaned_for_amt)
+    cleaned_for_amt = re.sub(r"\b\d{10,}\b", " ", cleaned_for_amt)
+
+    amt_candidates = re.findall(r"(?:₹|rs\.?|inr)?\s*(\d[\d,]*(?:\.\d{1,2})?)", cleaned_for_amt, flags=re.IGNORECASE)
+    amount = 0.0
+    if amt_candidates:
+        nums = [float(c.replace(",", "")) for c in amt_candidates if float(c.replace(",", "")) > 0]
+        if nums:
+            rs_match = re.search(r"(?:₹|rs\.?|inr)\s*(\d[\d,]*(?:\.\d{1,2})?)", cleaned_for_amt, flags=re.IGNORECASE)
+            amount = float(rs_match.group(1).replace(",", "")) if rs_match else max(nums)
+
     account = "Cash"
     if "kim" in low:
         account = "Bank of Baroda Kim"
@@ -183,34 +208,24 @@ def parse_whatsapp_line(text, known_parties, known_vehicles):
     elif any(w in low for w in ["gpay", "upi", "neft", "rtgs", "imps", "bank", "online"]):
         account = BANK_ACCOUNTS[0]
 
-    # 5. Type & Category detect
     e_type = "Expense"
     category = "Other"
-
     if any(w in low for w in ["diesel", "fuel", "petrol", "pump", "cng"]):
         category = "Diesel"
-        e_type = "Expense"
     elif any(w in low for w in ["toll", "fastag", "fasttag", "blackbuck"]):
         category = "Toll / FASTag"
-        e_type = "Expense"
     elif any(w in low for w in ["driver", "kharch", "bhatta", "advance", "khoraki", "hamali"]):
         category = "Driver Kharch"
-        e_type = "Expense"
     elif any(w in low for w in ["repair", "service", "tyre", "tire", "puncher", "puncture", "oil", "spare", "mechanic"]):
         category = "Repair & Maintenance"
-        e_type = "Expense"
     elif any(w in low for w in ["emi", "insurance", "tax", "permit", "passing", "fitness"]):
         category = "EMI / Insurance / Tax"
-        e_type = "Expense"
     elif any(w in low for w in ["salary", "pagar"]):
         category = "Salary"
-        e_type = "Expense"
     elif any(w in low for w in ["office", "rent", "light", "tea", "chai", "wifi", "recharge"]):
         category = "Office Expense"
-        e_type = "Expense"
     elif any(w in low for w in ["hired", "broker", "market truck"]):
         category = "Hired Truck Bhada"
-        e_type = "Expense"
     elif any(w in low for w in ["received", "recd", "aaya", "jama", "credit", "payment in", "bhada aaya", "vasooli"]):
         category = "Freight / Billing"
         e_type = "Income"
@@ -218,14 +233,13 @@ def parse_whatsapp_line(text, known_parties, known_vehicles):
         category = "Freight / Billing"
         e_type = "Income"
 
-    # 6. Party match (from existing parties)
     party = ""
     for p in sorted(known_parties, key=len, reverse=True):
         if p and p.lower() in low:
             party = p
             break
 
-    return {
+    return [{
         "Date": str(parsed_date),
         "Type": e_type,
         "Account": account,
@@ -234,7 +248,7 @@ def parse_whatsapp_line(text, known_parties, known_vehicles):
         "Amount": float(amount),
         "Party": party,
         "Vehicle": vehicle
-    }
+    }]
 
 # --- BALANCE & REPORT CALCULATIONS ---
 def calc_balance(df, account):
