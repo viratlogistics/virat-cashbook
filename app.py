@@ -12,7 +12,7 @@ st.set_page_config(page_title="Virat Logistics CashBook", page_icon="💰", layo
 # --- SETTINGS ---
 SHEET_NAME = "Virat_Logistics_Data"
 TAB_NAME = "CashBook"
-COLUMNS = ["Date", "Type", "Account", "Category", "Details", "Amount", "Party", "Vehicle"]
+COLUMNS = ["Date", "Type", "Account", "Category", "Details", "Amount", "Party", "Vehicle", "LR_No"]
 
 BANK_ACCOUNTS = [
     "Bank of Baroda",
@@ -70,7 +70,7 @@ def get_sheet():
     try:
         ws = spreadsheet.worksheet(TAB_NAME)
     except gspread.exceptions.WorksheetNotFound:
-        ws = spreadsheet.add_worksheet(title=TAB_NAME, rows="1000", cols="10")
+        ws = spreadsheet.add_worksheet(title=TAB_NAME, rows="1000", cols="12")
         ws.append_row(COLUMNS)
         return ws
 
@@ -93,7 +93,7 @@ def load_data():
         if col not in df.columns:
             df[col] = ""
     df = df[COLUMNS]
-    for txt_col in ["Date", "Type", "Account", "Category", "Details", "Party", "Vehicle"]:
+    for txt_col in ["Date", "Type", "Account", "Category", "Details", "Party", "Vehicle", "LR_No"]:
         df[txt_col] = (
             df[txt_col]
             .fillna("")
@@ -117,14 +117,14 @@ def parse_amount_str(amt_str, suffix=""):
         val *= 1000.0
     return val
 
-# --- WHATSAPP & GPAY SMART PARSER (RETURNS LIST OF ROWS) ---
+# --- WHATSAPP & GPAY SMART PARSER (WITH LR NO. + AUTO SPLIT) ---
 def parse_whatsapp_line(text, known_parties, known_vehicles):
     raw = " ".join(text.split()).strip()
     if not raw:
         return []
     low = raw.lower()
 
-    # 1. Date extract (DD/MM/YYYY, DD-MM-YY, YYYY-MM-DD)
+    # 1. Date extract
     parsed_date = date.today()
     date_match = re.search(r"\b(\d{1,2})[/-](\d{1,2})[/-](\d{2,4})\b", raw)
     iso_match = re.search(r"\b(\d{4})-(\d{1,2})-(\d{1,2})\b", raw)
@@ -143,7 +143,17 @@ def parse_whatsapp_line(text, known_parties, known_vehicles):
         except ValueError:
             pass
 
-    # 2. Vehicle extract (sirf apni 3 gaadiyan, baaki sab Market / Hired Truck)
+    # 2. LR No. extract (e.g. "Lr no. 5739", "LR-5739", "LR #5739", "LR 5739")
+    lr_no = ""
+    lr_match = re.search(
+        r"\b(?:lr|l\.r\.?)\s*(?:no\.?|number|#|:|-)?\s*([A-Za-z0-9/\-]+)",
+        raw,
+        flags=re.IGNORECASE
+    )
+    if lr_match:
+        lr_no = lr_match.group(1).strip().rstrip(".,")
+
+    # 3. Vehicle extract (sirf apni 3 gaadiyan, baaki sab Market / Hired Truck)
     vehicle = "Office / General"
     driver_matched = False
     veh_match = re.search(r"\b([A-Z]{2}[-\s]?\d{2}[-\s]?[A-Z]{1,2}[-\s]?\d{4})\b", raw, flags=re.IGNORECASE)
@@ -162,7 +172,7 @@ def parse_whatsapp_line(text, known_parties, known_vehicles):
         if vehicle == "Office / General" and any(w in low for w in ["hired", "market", "bahar ki gaadi", "through"]):
             vehicle = "Market / Hired Truck"
 
-    # 3. Special Trip + Broker Auto-Split (supports 6k, 6.5k, 6500, etc.)
+    # 4. Special Trip + Broker Auto-Split (supports 6k, 6.5k, 6500, etc.)
     booking_match = re.search(
         r"\bbooking\s*(?:₹|rs\.?|inr)?\s*(\d[\d,]*(?:\.\d{1,2})?)\s*(k)?\b",
         raw,
@@ -184,7 +194,6 @@ def parse_whatsapp_line(text, known_parties, known_vehicles):
         frt_amt = parse_amount_str(frt_match.group(1), frt_match.group(2))
         broker_name = broker_match.group(1).strip() if broker_match else ""
 
-        # Party match: 1) existing parties, 2) "to X (billing party)" pattern
         party_name = ""
         for p in sorted(known_parties, key=len, reverse=True):
             if p and p.lower() in low:
@@ -217,7 +226,8 @@ def parse_whatsapp_line(text, known_parties, known_vehicles):
                 "Details": raw,
                 "Amount": booking_amt,
                 "Party": party_name,
-                "Vehicle": vehicle
+                "Vehicle": vehicle,
+                "LR_No": lr_no
             },
             {
                 "Date": str(parsed_date),
@@ -227,12 +237,14 @@ def parse_whatsapp_line(text, known_parties, known_vehicles):
                 "Details": raw,
                 "Amount": frt_amt,
                 "Party": broker_name,
-                "Vehicle": vehicle
+                "Vehicle": vehicle,
+                "LR_No": lr_no
             }
         ]
 
-    # 4. Normal single-entry parsing (also supports 6k / 6.5k)
-    cleaned_for_amt = re.sub(r"\b[A-Z]{2}\s?\d{2}\s?[A-Z]{1,2}\s?\d{4}\b", " ", raw, flags=re.IGNORECASE)
+    # 5. Normal single-entry parsing (remove LR no., vehicle, dates, phone numbers before picking amount)
+    cleaned_for_amt = re.sub(r"\b(?:lr|l\.r\.?)\s*(?:no\.?|number|#|:|-)?\s*[A-Za-z0-9/\-]+", " ", raw, flags=re.IGNORECASE)
+    cleaned_for_amt = re.sub(r"\b[A-Z]{2}\s?\d{2}\s?[A-Z]{1,2}\s?\d{4}\b", " ", cleaned_for_amt, flags=re.IGNORECASE)
     cleaned_for_amt = re.sub(r"\b\d{1,2}[/-]\d{1,2}[/-]\d{2,4}\b", " ", cleaned_for_amt)
     cleaned_for_amt = re.sub(r"\b\d{4}-\d{1,2}-\d{1,2}\b", " ", cleaned_for_amt)
     cleaned_for_amt = re.sub(r"\b\d{10,}\b", " ", cleaned_for_amt)
@@ -278,7 +290,13 @@ def parse_whatsapp_line(text, known_parties, known_vehicles):
 
     e_type = "Expense"
     category = "Other"
-    if any(w in low for w in ["diesel", "fuel", "petrol", "pump", "cng"]):
+    if any(w in low for w in ["dena baki", "payable paid", "broker paid"]):
+        e_type = "Payable Paid"
+        category = "Payable Paid"
+    elif any(w in low for w in ["udhaar received", "vasooli", "lena baki"]):
+        e_type = "Udhaar Received"
+        category = "Udhaar Received"
+    elif any(w in low for w in ["diesel", "fuel", "petrol", "pump", "cng"]):
         category = "Diesel"
     elif any(w in low for w in ["toll", "fastag", "fasttag", "blackbuck"]):
         category = "Toll / FASTag"
@@ -294,10 +312,10 @@ def parse_whatsapp_line(text, known_parties, known_vehicles):
         category = "Office Expense"
     elif any(w in low for w in ["hired", "broker", "market truck"]):
         category = "Hired Truck Bhada"
-    elif any(w in low for w in ["received", "recd", "aaya", "jama", "credit", "payment in", "bhada aaya", "vasooli"]):
+    elif any(w in low for w in ["received", "recd", "aaya", "jama", "credit", "payment in", "bhada aaya"]):
         category = "Freight / Billing"
         e_type = "Income"
-    elif any(w in low for w in ["freight", "billing", "trip", "lr"]):
+    elif any(w in low for w in ["freight", "billing", "trip"]):
         category = "Freight / Billing"
         e_type = "Income"
 
@@ -315,7 +333,8 @@ def parse_whatsapp_line(text, known_parties, known_vehicles):
         "Details": raw,
         "Amount": float(amount),
         "Party": party,
-        "Vehicle": vehicle
+        "Vehicle": vehicle,
+        "LR_No": lr_no
     }]
 
 # --- BALANCE & REPORT CALCULATIONS ---
@@ -422,7 +441,6 @@ def get_vehicle_profit(ie_df, selected_month="All Months"):
     if sub.empty:
         return pd.DataFrame(columns=cols), pd.DataFrame()
 
-    # Sirf apni 3 gaadiyan hi Vehicle Profit mein aayengi
     sub = sub[sub["Vehicle"].isin(OWN_VEHICLES)].copy()
     if sub.empty:
         return pd.DataFrame(columns=cols), pd.DataFrame()
@@ -462,6 +480,7 @@ df = load_data()
 monthly_df, ie_df = get_monthly_summary(df)
 
 existing_parties = sorted([p for p in df["Party"].unique().tolist() if p]) if not df.empty else []
+existing_lrs = sorted([lr for lr in df["LR_No"].unique().tolist() if lr]) if not df.empty else []
 sheet_vehicles = [v for v in df["Vehicle"].unique().tolist() if v] if not df.empty else []
 all_vehicles = list(dict.fromkeys(DEFAULT_VEHICLES + sorted(sheet_vehicles)))
 
@@ -542,7 +561,11 @@ with tab1:
             sel_veh = st.selectbox("Vehicle (Gaadi No.)", veh_options)
             new_veh = st.text_input("Nayi Gaadi No. (agar '+ New Vehicle' chuna ho)")
 
-        e_det = st.text_input("Details / LR No. / Route / Remarks")
+        c_lr, c_det = st.columns([1, 2])
+        with c_lr:
+            e_lr = st.text_input("LR No. (Optional)", placeholder="e.g., 5739")
+        with c_det:
+            e_det = st.text_input("Details / Route / Remarks")
 
         if st.form_submit_button("💾 Save Entry", use_container_width=True):
             final_party = new_party.strip() if sel_party == "+ New Party" else ("" if sel_party == "None / General" else sel_party)
@@ -557,7 +580,7 @@ with tab1:
             else:
                 add_rows([[
                     str(e_date), e_type, e_acc, e_cat,
-                    e_det.strip(), float(e_amt), final_party, final_veh
+                    e_det.strip(), float(e_amt), final_party, final_veh, e_lr.strip()
                 ]])
                 st.success(f"Saved: {e_type} ({e_acc}) - ₹ {e_amt:,.2f}")
                 st.rerun()
@@ -600,7 +623,7 @@ with tab_wa:
 
             if parsed_rows:
                 st.session_state["wa_preview"] = pd.DataFrame(parsed_rows)
-                st.success(f"{len(parsed_rows)} entry row(s) extract ho gayi! Neeche check karke Save karein.")
+                st.success(f"{len(parsed_rows)} entry row(s) extract ho gayi! Neeche Type / Party / LR_No check karke Save karein.")
 
     else:
         wa_text = st.text_area(
@@ -625,16 +648,20 @@ with tab_wa:
                 st.session_state["wa_preview"] = pd.DataFrame(parsed_rows)
 
     if "wa_preview" in st.session_state and not st.session_state["wa_preview"].empty:
-        st.info("Neeche table mein agar koi Amount / Account / Party / Vehicle badalna ho to double-click karke edit kar lein, phir **Save All** dabayein.")
+        st.info("💡 **Dena Baki payment** ke liye Type mein **`Payable Paid`** aur **Party se payment aaye** toh **`Udhaar Received`** chunein — isse Profit par zero asar padega aur party balance exact adjust hoga.")
         edited_df = st.data_editor(
             st.session_state["wa_preview"],
             num_rows="dynamic",
             use_container_width=True,
             column_config={
-                "Type": st.column_config.SelectboxColumn("Type", options=["Income", "Expense", "Opening Balance"]),
+                "Type": st.column_config.SelectboxColumn(
+                    "Type",
+                    options=["Income", "Expense", "Opening Balance", "Payable Paid", "Udhaar Received"]
+                ),
                 "Account": st.column_config.SelectboxColumn("Account", options=ALL_ACCOUNTS),
                 "Category": st.column_config.SelectboxColumn("Category", options=CATEGORIES),
-                "Amount": st.column_config.NumberColumn("Amount (₹)", min_value=0.0, step=100.0)
+                "Amount": st.column_config.NumberColumn("Amount (₹)", min_value=0.0, step=100.0),
+                "LR_No": st.column_config.TextColumn("LR No.")
             }
         )
 
@@ -644,21 +671,32 @@ with tab_wa:
                 to_save = []
                 for _, r in edited_df.iterrows():
                     amt = float(pd.to_numeric(r["Amount"], errors="coerce") or 0.0)
-                    if amt > 0:
-                        to_save.append([
-                            str(r["Date"]).strip(),
-                            str(r["Type"]).strip(),
-                            str(r["Account"]).strip(),
-                            str(r["Category"]).strip(),
-                            str(r["Details"]).strip(),
-                            amt,
-                            str(r["Party"]).strip(),
-                            str(r["Vehicle"]).strip()
-                        ])
+                    if amt <= 0:
+                        continue
+                    r_date = str(r["Date"]).strip()
+                    r_type = str(r["Type"]).strip()
+                    r_acc = str(r["Account"]).strip()
+                    r_cat = str(r["Category"]).strip()
+                    r_det = str(r["Details"]).strip()
+                    r_party = str(r["Party"]).strip()
+                    r_veh = str(r["Vehicle"]).strip()
+                    r_lr = str(r.get("LR_No", "")).strip()
+
+                    if r_type == "Payable Paid":
+                        # Bank/Cash se cut + Dena Baki adjust (Profit par ZERO effect)
+                        to_save.append([r_date, "Transfer Out", r_acc, "Payable Paid", r_det, amt, r_party, r_veh, r_lr])
+                        to_save.append([r_date, "Transfer In", PAYABLE_ACC, "Payable Paid", r_det, amt, r_party, r_veh, r_lr])
+                    elif r_type == "Udhaar Received":
+                        # Bank/Cash mein add + Lena Baki adjust (Profit par ZERO effect)
+                        to_save.append([r_date, "Transfer Out", RECEIVABLE_ACC, "Udhaar Received", r_det, amt, r_party, r_veh, r_lr])
+                        to_save.append([r_date, "Transfer In", r_acc, "Udhaar Received", r_det, amt, r_party, r_veh, r_lr])
+                    else:
+                        to_save.append([r_date, r_type, r_acc, r_cat, r_det, amt, r_party, r_veh, r_lr])
+
                 if to_save:
                     add_rows(to_save)
                     st.session_state.pop("wa_preview", None)
-                    st.success(f"{len(to_save)} entries Google Sheet mein save ho gayi!")
+                    st.success(f"{len(to_save)} row(s) Google Sheet mein save ho gayi!")
                     st.rerun()
                 else:
                     st.error("Kisi bhi row mein Amount 0 se zyada nahi hai.")
@@ -696,10 +734,14 @@ with tab2:
                 new_p = st.text_input("Nayi Party ka Naam (agar list mein nahi hai)")
             with t3:
                 t_amt = st.number_input("Received Amount (₹)", min_value=0.0, step=500.0)
-                t_det = st.text_input("Bill Ref / Cheque / UTR No.")
+                sel_lr = st.selectbox("LR No. Ref (Optional)", ["None", "+ Type LR"] + existing_lrs)
+                custom_lr = st.text_input("Naya LR No. (agar '+ Type LR' chuna ho)")
+
+            t_det = st.text_input("Bill Ref / Cheque / UTR No.")
 
             if st.form_submit_button("✅ Payment Receive Save Karein", use_container_width=True):
                 final_p = new_p.strip() if sel_p == "+ New Party" else sel_p
+                final_lr = custom_lr.strip() if sel_lr == "+ Type LR" else ("" if sel_lr == "None" else sel_lr)
                 if t_amt <= 0:
                     st.error("Amount 0 se zyada hona chahiye.")
                 elif not final_p:
@@ -707,8 +749,8 @@ with tab2:
                 else:
                     note = t_det.strip() or f"Udhaar received in {to_acc}"
                     add_rows([
-                        [str(t_date), "Transfer Out", RECEIVABLE_ACC, "Udhaar Received", note, float(t_amt), final_p, ""],
-                        [str(t_date), "Transfer In", to_acc, "Udhaar Received", note, float(t_amt), final_p, ""]
+                        [str(t_date), "Transfer Out", RECEIVABLE_ACC, "Udhaar Received", note, float(t_amt), final_p, "", final_lr],
+                        [str(t_date), "Transfer In", to_acc, "Udhaar Received", note, float(t_amt), final_p, "", final_lr]
                     ])
                     st.success(f"₹ {t_amt:,.2f} ({final_p}) {to_acc} mein add aur Udhaar se kam ho gaya!")
                     st.rerun()
@@ -728,10 +770,14 @@ with tab2:
                 new_p = st.text_input("Naya Naam (agar list mein nahi hai)")
             with t3:
                 t_amt = st.number_input("Paid Amount (₹)", min_value=0.0, step=500.0)
-                t_det = st.text_input("Ref / Truck / Remarks")
+                sel_lr = st.selectbox("LR No. Ref (Optional)", ["None", "+ Type LR"] + existing_lrs, key="pay_lr_sel")
+                custom_lr = st.text_input("Naya LR No. (agar '+ Type LR' chuna ho)", key="pay_lr_txt")
+
+            t_det = st.text_input("UTR / Truck / Remarks")
 
             if st.form_submit_button("✅ Payment Paid Save Karein", use_container_width=True):
                 final_p = new_p.strip() if sel_p == "+ New Party" else sel_p
+                final_lr = custom_lr.strip() if sel_lr == "+ Type LR" else ("" if sel_lr == "None" else sel_lr)
                 if t_amt <= 0:
                     st.error("Amount 0 se zyada hona chahiye.")
                 elif not final_p:
@@ -739,8 +785,8 @@ with tab2:
                 else:
                     note = t_det.strip() or f"Payable paid from {from_acc}"
                     add_rows([
-                        [str(t_date), "Transfer Out", from_acc, "Payable Paid", note, float(t_amt), final_p, ""],
-                        [str(t_date), "Transfer In", PAYABLE_ACC, "Payable Paid", note, float(t_amt), final_p, ""]
+                        [str(t_date), "Transfer Out", from_acc, "Payable Paid", note, float(t_amt), final_p, "", final_lr],
+                        [str(t_date), "Transfer In", PAYABLE_ACC, "Payable Paid", note, float(t_amt), final_p, "", final_lr]
                     ])
                     st.success(f"₹ {t_amt:,.2f} ({final_p}) {from_acc} se cut aur Dena Baki se kam ho gaya!")
                     st.rerun()
@@ -765,8 +811,8 @@ with tab2:
                 else:
                     note = t_det.strip() or f"{from_acc} to {to_acc}"
                     add_rows([
-                        [str(t_date), "Transfer Out", from_acc, "Contra Transfer", note, float(t_amt), "", ""],
-                        [str(t_date), "Transfer In", to_acc, "Contra Transfer", note, float(t_amt), "", ""]
+                        [str(t_date), "Transfer Out", from_acc, "Contra Transfer", note, float(t_amt), "", "", ""],
+                        [str(t_date), "Transfer In", to_acc, "Contra Transfer", note, float(t_amt), "", "", ""]
                     ])
                     st.success(f"₹ {t_amt:,.2f} {from_acc} se {to_acc} mein transfer ho gaya!")
                     st.rerun()
@@ -907,7 +953,7 @@ with tab4:
 
             with st.expander(f"📋 {sel_one_veh} ki Saari Entries Dekhein"):
                 st.dataframe(
-                    v_sub[["Date", "Type", "Account", "Category", "Party", "Details", "Amount"]].iloc[::-1].reset_index(drop=True),
+                    v_sub[["Date", "LR_No", "Type", "Account", "Category", "Party", "Details", "Amount"]].iloc[::-1].reset_index(drop=True),
                     use_container_width=True
                 )
 
@@ -966,13 +1012,13 @@ with tab5:
         )
 
 # ==========================================
-# TAB 7: PASSBOOK & FILTER
+# TAB 7: PASSBOOK & FILTER (WITH LR NO. FILTER)
 # ==========================================
 with tab6:
     if df.empty:
         st.info("Abhi koi entry nahi hai. Pehle har account ka Opening Balance add karein.")
     else:
-        f1, f2, f3, f4 = st.columns(4)
+        f1, f2, f3, f4, f5 = st.columns(5)
         with f1:
             acc_filter = st.selectbox("Filter Account", ["All"] + ALL_ACCOUNTS)
         with f2:
@@ -981,8 +1027,10 @@ with tab6:
             party_filter = st.selectbox("Filter Party", ["All"] + existing_parties)
         with f4:
             veh_filter = st.selectbox("Filter Vehicle", ["All"] + all_vehicles)
+        with f5:
+            lr_filter = st.selectbox("Filter LR No.", ["All"] + existing_lrs)
 
-        search_txt = st.text_input("Search Details / LR / Remarks")
+        search_txt = st.text_input("Search Details / Remarks / LR")
 
         view = df.copy()
         if acc_filter != "All":
@@ -993,8 +1041,14 @@ with tab6:
             view = view[view["Party"] == party_filter]
         if veh_filter != "All":
             view = view[view["Vehicle"] == veh_filter]
+        if lr_filter != "All":
+            view = view[view["LR_No"] == lr_filter]
         if search_txt.strip():
-            view = view[view["Details"].astype(str).str.contains(search_txt.strip(), case=False, na=False)]
+            mask = (
+                view["Details"].astype(str).str.contains(search_txt.strip(), case=False, na=False)
+                | view["LR_No"].astype(str).str.contains(search_txt.strip(), case=False, na=False)
+            )
+            view = view[mask]
 
         view = view.iloc[::-1].reset_index(drop=True)
         st.dataframe(view, use_container_width=True)
