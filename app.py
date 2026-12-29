@@ -74,7 +74,6 @@ def get_sheet():
         ws.append_row(COLUMNS)
         return ws
 
-    # Agar G1 (Party) aur H1 (Vehicle) missing hon toh khud add kar dega
     headers = ws.row_values(1)
     if not headers:
         ws.append_row(COLUMNS)
@@ -111,9 +110,16 @@ def add_rows(rows):
         sheet.append_row(r)
     st.cache_data.clear()
 
+# --- HELPER: "6k" -> 6000, "6.5k" -> 6500, "7,500" -> 7500 ---
+def parse_amount_str(amt_str, suffix=""):
+    val = float(amt_str.replace(",", ""))
+    if suffix and suffix.lower() == "k":
+        val *= 1000.0
+    return val
+
 # --- WHATSAPP & GPAY SMART PARSER (RETURNS LIST OF ROWS) ---
 def parse_whatsapp_line(text, known_parties, known_vehicles):
-    raw = text.strip()
+    raw = " ".join(text.split()).strip()
     if not raw:
         return []
     low = raw.lower()
@@ -156,25 +162,51 @@ def parse_whatsapp_line(text, known_parties, known_vehicles):
         if vehicle == "Office / General" and any(w in low for w in ["hired", "market", "bahar ki gaadi", "through"]):
             vehicle = "Market / Hired Truck"
 
-    # 3. Special Trip + Broker Auto-Split (e.g., "Through Ks Trans FRT 6300 booking 6500")
-    booking_match = re.search(r"\bbooking\s*(?:₹|rs\.?|inr)?\s*(\d[\d,]*(?:\.\d{1,2})?)", raw, flags=re.IGNORECASE)
-    frt_match = re.search(r"\b(?:frt|freight|hire|bhada)\s*(?:₹|rs\.?|inr)?\s*(\d[\d,]*(?:\.\d{1,2})?)", raw, flags=re.IGNORECASE)
+    # 3. Special Trip + Broker Auto-Split (supports 6k, 6.5k, 6500, etc.)
+    booking_match = re.search(
+        r"\bbooking\s*(?:₹|rs\.?|inr)?\s*(\d[\d,]*(?:\.\d{1,2})?)\s*(k)?\b",
+        raw,
+        flags=re.IGNORECASE
+    )
+    frt_match = re.search(
+        r"\b(?:frt|freight|hire|bhada)\s*(?:₹|rs\.?|inr)?\s*(\d[\d,]*(?:\.\d{1,2})?)\s*(k)?\b",
+        raw,
+        flags=re.IGNORECASE
+    )
     broker_match = re.search(
-        r"\bthrough\s+([A-Za-z0-9 &.\-]+?)(?=\s+(?:frt|freight|booking|rs|₹|\d)|\.|,|$)",
+        r"\bthrough\s+([A-Za-z0-9 &.\-]+?)(?=\s+(?:frt|freight|hire|bhada|booking|rs|₹|\d)|\.|,|$)",
         raw,
         flags=re.IGNORECASE
     )
 
     if booking_match and frt_match:
-        booking_amt = float(booking_match.group(1).replace(",", ""))
-        frt_amt = float(frt_match.group(1).replace(",", ""))
+        booking_amt = parse_amount_str(booking_match.group(1), booking_match.group(2))
+        frt_amt = parse_amount_str(frt_match.group(1), frt_match.group(2))
         broker_name = broker_match.group(1).strip() if broker_match else ""
 
+        # Party match: 1) existing parties, 2) "to X (billing party)" pattern
         party_name = ""
         for p in sorted(known_parties, key=len, reverse=True):
             if p and p.lower() in low:
                 party_name = p
                 break
+
+        if not party_name:
+            bp_match = re.search(
+                r"\bto\s+([A-Za-z0-9 &.\-]+?)\s*\(\s*billing\s*party\s*\)",
+                raw,
+                flags=re.IGNORECASE
+            )
+            if bp_match:
+                party_name = bp_match.group(1).strip()
+            else:
+                bp_fallback = re.search(
+                    r"([A-Za-z0-9 &.\-]+?)\s*\(\s*billing\s*party\s*\)",
+                    raw,
+                    flags=re.IGNORECASE
+                )
+                if bp_fallback:
+                    party_name = bp_fallback.group(1).strip()
 
         return [
             {
@@ -199,26 +231,34 @@ def parse_whatsapp_line(text, known_parties, known_vehicles):
             }
         ]
 
-    # 4. Normal single-entry parsing
+    # 4. Normal single-entry parsing (also supports 6k / 6.5k)
     cleaned_for_amt = re.sub(r"\b[A-Z]{2}\s?\d{2}\s?[A-Z]{1,2}\s?\d{4}\b", " ", raw, flags=re.IGNORECASE)
     cleaned_for_amt = re.sub(r"\b\d{1,2}[/-]\d{1,2}[/-]\d{2,4}\b", " ", cleaned_for_amt)
     cleaned_for_amt = re.sub(r"\b\d{4}-\d{1,2}-\d{1,2}\b", " ", cleaned_for_amt)
     cleaned_for_amt = re.sub(r"\b\d{10,}\b", " ", cleaned_for_amt)
 
-    amt_candidates = re.findall(r"(?:₹|rs\.?|inr)?\s*(\d[\d,]*(?:\.\d{1,2})?)", cleaned_for_amt, flags=re.IGNORECASE)
+    amt_candidates = re.findall(
+        r"(?:₹|rs\.?|inr)?\s*(\d[\d,]*(?:\.\d{1,2})?)\s*(k)?\b",
+        cleaned_for_amt,
+        flags=re.IGNORECASE
+    )
     amount = 0.0
     if amt_candidates:
         nums = []
-        for c in amt_candidates:
+        for num_str, suf in amt_candidates:
             try:
-                val = float(c.replace(",", ""))
+                val = parse_amount_str(num_str, suf)
                 if val > 0:
                     nums.append(val)
             except ValueError:
                 pass
         if nums:
-            rs_match = re.search(r"(?:₹|rs\.?|inr)\s*(\d[\d,]*(?:\.\d{1,2})?)", cleaned_for_amt, flags=re.IGNORECASE)
-            amount = float(rs_match.group(1).replace(",", "")) if rs_match else max(nums)
+            rs_match = re.search(
+                r"(?:₹|rs\.?|inr)\s*(\d[\d,]*(?:\.\d{1,2})?)\s*(k)?\b",
+                cleaned_for_amt,
+                flags=re.IGNORECASE
+            )
+            amount = parse_amount_str(rs_match.group(1), rs_match.group(2)) if rs_match else max(nums)
 
     account = "Cash"
     if "kim" in low:
@@ -382,7 +422,7 @@ def get_vehicle_profit(ie_df, selected_month="All Months"):
     if sub.empty:
         return pd.DataFrame(columns=cols), pd.DataFrame()
 
-    # Sirf apni 3 gaadiyan hi Vehicle Profit mein aayengi (broker/market gaadiyan bahar rahengi)
+    # Sirf apni 3 gaadiyan hi Vehicle Profit mein aayengi
     sub = sub[sub["Vehicle"].isin(OWN_VEHICLES)].copy()
     if sub.empty:
         return pd.DataFrame(columns=cols), pd.DataFrame()
@@ -527,7 +567,7 @@ with tab1:
 # ==========================================
 with tab_wa:
     st.subheader("⚡ WhatsApp Paste & GPay Screenshot Upload")
-    st.caption("Text message paste karein ya GPay/Bill screenshot upload karein — app khud padhkar preview table bana dega.")
+    st.caption("1 multi-line message seedha paste karein. Agar 2–3 alag trips ek saath paste karni hon toh unke beech `---` lagayein.")
 
     input_mode = st.radio(
         "Entry Source Chunein:",
@@ -565,17 +605,22 @@ with tab_wa:
     else:
         wa_text = st.text_area(
             "WhatsApp Messages Yahan Paste Karein",
-            height=140,
-            placeholder="GJ 05AU 7096.Lr no 5737.Morai, Vapi to Sky high polypack. Ank.Through Ks Trans FRT 6300 booking 6500.\nDiesel 2500 GJ12BX4717 ICICI\nAadil Shah 1500 ICICI"
+            height=150,
+            placeholder="DD 01H 9943\n8353905338.\nLr no. 5739.\nAnup Indus. Gundlav to Hle Maroli(billing party).\nThrough Veer FRT 6k booking 7500.\n---\nDiesel 2500 GJ12BX4717 ICICI"
         )
         if st.button("🔍 Parse Messages (Preview Banayein)", use_container_width=True):
-            lines = [ln.strip() for ln in wa_text.splitlines() if ln.strip()]
-            if not lines:
+            if not wa_text.strip():
                 st.warning("Pehle kam se kam 1 message paste karein.")
             else:
+                if "---" in wa_text:
+                    blocks = [b.strip() for b in wa_text.split("---") if b.strip()]
+                else:
+                    joined_block = " ".join([ln.strip() for ln in wa_text.splitlines() if ln.strip()])
+                    blocks = [joined_block]
+
                 parsed_rows = []
-                for ln in lines:
-                    res_list = parse_whatsapp_line(ln, existing_parties, all_vehicles)
+                for blk in blocks:
+                    res_list = parse_whatsapp_line(blk, existing_parties, all_vehicles)
                     parsed_rows.extend(res_list)
                 st.session_state["wa_preview"] = pd.DataFrame(parsed_rows)
 
