@@ -545,7 +545,7 @@ with tab_wa:
                 for ln in lines:
                     res = parse_whatsapp_line(ln, existing_parties, all_vehicles)
                     if res:
-                        parsed_rows.append(res)
+                        parsed_rows.extend(res)
                 st.session_state["wa_preview"] = pd.DataFrame(parsed_rows)
 
     # --- SHARED EDITABLE PREVIEW & SAVE ---
