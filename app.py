@@ -242,36 +242,76 @@ def parse_whatsapp_line(text, known_parties, known_vehicles):
             }
         ]
 
-    # 5. Normal single-entry parsing (remove LR no., vehicle, dates, phone numbers before picking amount)
-    cleaned_for_amt = re.sub(r"\b(?:lr|l\.r\.?)\s*(?:no\.?|number|#|:|-)?\s*[A-Za-z0-9/\-]+", " ", raw, flags=re.IGNORECASE)
+    # 5. Normal single-entry parsing (GPay / UPI SS + WhatsApp text ke liye upgraded)
+    # 5a. Party / Receiver naam GPay screenshot se pehle nikal lein ("To: REHAN KHAN" ya "To REHAN Khan")
+    party = ""
+    for p in sorted(known_parties, key=len, reverse=True):
+        if p and p.lower() in low:
+            party = p
+            break
+
+    if not party:
+        to_match = re.search(
+            r"\bTo[:\s]+([A-Za-z][A-Za-z\s.]{1,35}?)(?=\s+(?:\+91|••••|\*{2,}|\.{2,}|from\b|on\b|google\b|upi\b|bank\b|completed\b|pay\b|₹|rs\b|\d)|$)",
+            raw,
+            flags=re.IGNORECASE
+        )
+        if to_match:
+            candidate_party = to_match.group(1).strip(" .:-")
+            if candidate_party.lower() not in ["you", "self", "bank", "virat logistics"]:
+                party = candidate_party.title()
+
+    # 5b. Noise numbers hatayein taaki UPI ID / Phone / Bank last 4 digit / Time kabhi Amount na bane
+    cleaned_for_amt = raw
+    cleaned_for_amt = re.sub(r"\b(?:upi\s*reference\s*number|utr|ref(?:erence)?\s*(?:no\.?|number|id)?|transaction\s*id|txn\s*id)\s*[:#\-]?\s*[A-Za-z0-9]+", " ", cleaned_for_amt, flags=re.IGNORECASE)
+    cleaned_for_amt = re.sub(r"\b(?:lr|l\.r\.?)\s*(?:no\.?|number|#|:|-)?\s*[A-Za-z0-9/\-]+", " ", cleaned_for_amt, flags=re.IGNORECASE)
     cleaned_for_amt = re.sub(r"\b[A-Z]{2}\s?\d{2}\s?[A-Z]{1,2}\s?\d{4}\b", " ", cleaned_for_amt, flags=re.IGNORECASE)
     cleaned_for_amt = re.sub(r"\b\d{1,2}[/-]\d{1,2}[/-]\d{2,4}\b", " ", cleaned_for_amt)
     cleaned_for_amt = re.sub(r"\b\d{4}-\d{1,2}-\d{1,2}\b", " ", cleaned_for_amt)
+    cleaned_for_amt = re.sub(r"\b\d{1,2}\s+(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\s+\d{2,4}\b", " ", cleaned_for_amt, flags=re.IGNORECASE)
+    cleaned_for_amt = re.sub(r"\b\d{1,2}:\d{2}\s*(?:am|pm)?\b", " ", cleaned_for_amt, flags=re.IGNORECASE)
+    cleaned_for_amt = re.sub(r"[•*\.xX]{2,}\s*\d+", " ", cleaned_for_amt)
+    cleaned_for_amt = re.sub(r"\d+@\w+", " ", cleaned_for_amt)
+    cleaned_for_amt = re.sub(r"\+91[\s\-]*\d*", " ", cleaned_for_amt)
+    cleaned_for_amt = re.sub(r"\b(?:bank of baroda|bob|icici|idfc|sbi|hdfc|axis|kotak)\s*(?:bank)?\s*\d{3,4}\b", " ", cleaned_for_amt, flags=re.IGNORECASE)
     cleaned_for_amt = re.sub(r"\b\d{10,}\b", " ", cleaned_for_amt)
 
-    amt_candidates = re.findall(
-        r"(?:₹|rs\.?|inr)?\s*(\d[\d,]*(?:\.\d{1,2})?)\s*(k)?\b",
+    # 5c. Asli Amount extract (₹/Rs wale ko first priority, 6k/6.5k support ke saath)
+    amount = 0.0
+    rs_match = re.search(
+        r"(?:₹|rs\.?|inr)\s*(\d[\d,]*(?:\.\d{1,2})?)\s*(k)?\b",
         cleaned_for_amt,
         flags=re.IGNORECASE
     )
-    amount = 0.0
-    if amt_candidates:
+    if rs_match:
+        amount = parse_amount_str(rs_match.group(1), rs_match.group(2))
+    else:
+        amt_candidates = re.findall(
+            r"\b(\d[\d,]*(?:\.\d{1,2})?)\s*(k)?\b",
+            cleaned_for_amt,
+            flags=re.IGNORECASE
+        )
         nums = []
         for num_str, suf in amt_candidates:
             try:
                 val = parse_amount_str(num_str, suf)
-                if val > 0:
+                # Chhote stray numbers (jaise 1, 2, 7) aur years (2025/2026) ko skip karein agar aur option ho
+                if val > 0 and val not in [2024, 2025, 2026, 2027]:
                     nums.append(val)
             except ValueError:
                 pass
         if nums:
-            rs_match = re.search(
-                r"(?:₹|rs\.?|inr)\s*(\d[\d,]*(?:\.\d{1,2})?)\s*(k)?\b",
-                cleaned_for_amt,
-                flags=re.IGNORECASE
-            )
-            amount = parse_amount_str(rs_match.group(1), rs_match.group(2)) if rs_match else max(nums)
+            # GPay OCR mein ₹ symbol miss hone par aksar "1,500" pehle aata hai
+            comma_nums = [
+                parse_amount_str(m.group(1), m.group(2))
+                for m in re.finditer(r"\b(\d{1,3}(?:,\d{2,3})+(?:\.\d{1,2})?)\s*(k)?\b", cleaned_for_amt, flags=re.IGNORECASE)
+            ]
+            if comma_nums:
+                amount = comma_nums[0]
+            else:
+                amount = max(nums)
 
+    # 5d. Account detect
     account = "Cash"
     if "kim" in low:
         account = "Bank of Baroda Kim"
@@ -285,9 +325,10 @@ def parse_whatsapp_line(text, known_parties, known_vehicles):
         account = RECEIVABLE_ACC
     elif "payable" in low or "dena" in low:
         account = PAYABLE_ACC
-    elif any(w in low for w in ["gpay", "upi", "neft", "rtgs", "imps", "bank", "online"]):
+    elif any(w in low for w in ["gpay", "google pay", "upi", "neft", "rtgs", "imps", "bank", "online"]):
         account = BANK_ACCOUNTS[0]
 
+    # 5e. Type & Category detect
     e_type = "Expense"
     category = "Other"
     if any(w in low for w in ["dena baki", "payable paid", "broker paid"]):
@@ -319,12 +360,6 @@ def parse_whatsapp_line(text, known_parties, known_vehicles):
         category = "Freight / Billing"
         e_type = "Income"
 
-    party = ""
-    for p in sorted(known_parties, key=len, reverse=True):
-        if p and p.lower() in low:
-            party = p
-            break
-
     return [{
         "Date": str(parsed_date),
         "Type": e_type,
@@ -336,7 +371,6 @@ def parse_whatsapp_line(text, known_parties, known_vehicles):
         "Vehicle": vehicle,
         "LR_No": lr_no
     }]
-
 # --- BALANCE & REPORT CALCULATIONS ---
 def calc_balance(df, account):
     if df.empty:
