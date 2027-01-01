@@ -126,11 +126,12 @@ def load_data():
 def add_rows(rows):
     try:
         sheet = get_sheet()
-        sheet.append_rows(rows, value_input_option="USER_ENTERED")
+        # Blank rows skip karke exact next row par likhne ke liye
+        sheet.append_rows(rows, value_input_option="USER_ENTERED", table_range="A1")
         st.cache_data.clear()
         return True, ""
     except Exception as e:
-        return False, str(e)
+        return False, repr(e)
 
 # --- HELPER: "6k" -> 6000, "6.5k" -> 6500, "7,500" -> 7500 ---
 def parse_amount_str(amt_str, suffix=""):
@@ -604,20 +605,23 @@ tab1, tab_wa, tab2, tab3, tab4, tab5, tab6 = st.tabs([
 ])
 
 # ==========================================
-# TAB 1: INCOME / EXPENSE / OPENING BALANCE
+# TAB 1: INCOME / EXPENSE / PAYABLE PAID / UDHAAR RECEIVED / OPENING BALANCE
 # ==========================================
 with tab1:
-    st.caption("💡 Credit/Billing trip ke liye Account mein **Party Udhaar (Receivable)** aur udhaar kharch ke liye **Dena Baki (Payable)** chunein.")
+    st.caption("💡 Credit/Billing trip ke liye **Income** > **Party Udhaar (Receivable)**, aur udhaar kharch ke liye **Expense** > **Dena Baki (Payable)** chunein. Payment adjust karne ke liye **Payable Paid** ya **Udhaar Received** chunein (Profit par zero asar).")
     with st.form("entry_form", clear_on_submit=True):
         col1, col2, col3 = st.columns(3)
         with col1:
             e_date = st.date_input("Date", date.today())
-            e_type = st.selectbox("Entry Type", ["Income", "Expense", "Opening Balance"])
-            e_acc = st.selectbox("Account", ALL_ACCOUNTS)
+            e_type = st.selectbox(
+                "Entry Type",
+                ["Income", "Expense", "Payable Paid", "Udhaar Received", "Opening Balance"]
+            )
+            e_acc = st.selectbox("Account (Bank / Cash / Udhaar)", ALL_ACCOUNTS)
         with col2:
             e_cat = st.selectbox("Category", CATEGORIES)
             party_options = ["None / General", "+ New Party"] + existing_parties
-            sel_party = st.selectbox("Select Party (Optional / Udhaar ke liye zaroori)", party_options)
+            sel_party = st.selectbox("Select Party (Udhaar / Payment ke liye zaroori)", party_options)
             new_party = st.text_input("Nayi Party ka Naam (agar '+ New Party' chuna ho)")
         with col3:
             e_amt = st.number_input("Amount (₹)", min_value=0.0, step=100.0)
@@ -627,25 +631,45 @@ with tab1:
         with c_lr:
             e_lr = st.text_input("LR No. (Optional)", placeholder="e.g., 5739")
         with c_det:
-            e_det = st.text_input("Details / Route / Remarks")
+            e_det = st.text_input("Details / Route / UTR / Remarks")
 
         if st.form_submit_button("💾 Save Entry", use_container_width=True):
             final_party = new_party.strip() if sel_party == "+ New Party" else ("" if sel_party == "None / General" else sel_party)
+
             if e_amt <= 0:
                 st.error("Amount 0 se zyada hona chahiye.")
-            elif e_acc in [RECEIVABLE_ACC, PAYABLE_ACC] and not final_party:
-                st.error("Udhaar / Dena Baki entry ke liye Party ka naam select ya type karna zaroori hai.")
+            elif e_type in ["Payable Paid", "Udhaar Received"] and e_acc not in LIQUID_ACCOUNTS:
+                st.error(f"{e_type} ke liye Account mein Cash ya apna Bank Account chunein.")
+            elif (e_acc in [RECEIVABLE_ACC, PAYABLE_ACC] or e_type in ["Payable Paid", "Udhaar Received"]) and not final_party:
+                st.error("Udhaar / Payment entry ke liye Party ka naam select ya type karna zaroori hai.")
             else:
-                ok, err = add_rows([[
-                    str(e_date), e_type, e_acc, e_cat,
-                    e_det.strip(), float(e_amt), final_party, sel_veh, e_lr.strip()
-                ]])
+                det_txt = e_det.strip() or f"{e_type} - {final_party}"
+                if e_type == "Payable Paid":
+                    rows_to_add = [
+                        [str(e_date), "Transfer Out", e_acc, "Payable Paid", det_txt, float(e_amt), final_party, sel_veh, e_lr.strip()],
+                        [str(e_date), "Transfer In", PAYABLE_ACC, "Payable Paid", det_txt, float(e_amt), final_party, sel_veh, e_lr.strip()]
+                    ]
+                elif e_type == "Udhaar Received":
+                    rows_to_add = [
+                        [str(e_date), "Transfer Out", RECEIVABLE_ACC, "Udhaar Received", det_txt, float(e_amt), final_party, sel_veh, e_lr.strip()],
+                        [str(e_date), "Transfer In", e_acc, "Udhaar Received", det_txt, float(e_amt), final_party, sel_veh, e_lr.strip()]
+                    ]
+                else:
+                    rows_to_add = [[
+                        str(e_date), e_type, e_acc, e_cat,
+                        det_txt, float(e_amt), final_party, sel_veh, e_lr.strip()
+                    ]]
+
+                ok, err = add_rows(rows_to_add)
                 if ok:
-                    st.success(f"Saved: {e_type} ({e_acc}) - ₹ {e_amt:,.2f}")
+                    st.success(f"✅ Save ho gaya! {e_type} ({final_party or e_acc}) - ₹ {e_amt:,.2f}")
+                    st.session_state["last_save_msg"] = f"Last saved: {e_type} - ₹ {e_amt:,.2f} ({final_party or e_acc})"
                     st.rerun()
                 else:
-                    st.error(f"Google Sheet mein save nahi hua: {err}")
+                    st.error(f"❌ Google Sheet mein save nahi hua! Error: {err}")
 
+    if "last_save_msg" in st.session_state:
+        st.info(st.session_state["last_save_msg"])
 # ==========================================
 # TAB 2: WHATSAPP QUICK PASTE + IMAGE UPLOAD
 # ==========================================
