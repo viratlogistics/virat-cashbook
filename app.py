@@ -85,10 +85,20 @@ def get_sheet():
 @st.cache_data(ttl=15)
 def load_data():
     sheet = get_sheet()
-    data = sheet.get_all_records()
-    if not data:
+    values = sheet.get_all_values()
+    if not values or len(values) < 2:
         return pd.DataFrame(columns=COLUMNS)
-    df = pd.DataFrame(data)
+
+    headers = [h.strip() for h in values[0]]
+    rows = values[1:]
+    # Har row ko headers ki length ke barabar pad/trim karein
+    num_cols = len(headers)
+    clean_rows = [
+        (r + [""] * (num_cols - len(r)))[:num_cols]
+        for r in rows
+    ]
+    df = pd.DataFrame(clean_rows, columns=headers)
+
     for col in COLUMNS:
         if col not in df.columns:
             df[col] = ""
